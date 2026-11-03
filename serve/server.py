@@ -5123,6 +5123,9 @@ class Service:
         value = req.get("reasoning_budget_tokens")
         if value is None:                                # a null does not hide the other name
             value = req.get("thinking_budget_tokens")
+        for name in ("thinking_budget", "thinking_token_budget"):   # the names agent harnesses such as pi send (#3340, #2140)
+            if value is None:
+                value = req.get(name)
         if value is None:
             value = self.reasoning_budget_tokens
             if not value and self.family == "deepseek41" and not self.reasoning_budget_configured:
