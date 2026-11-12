@@ -2138,14 +2138,59 @@ template <> struct KqSplit<8> {   // Q8_0 (vec_dot_q8_0_q8_1)
         return r.d * d8_1 * ((float) sumi);
     }
 };
+// Q5_0 routed-expert down (native_down_kernel only; the gate/up and dense paths keep vec_dot_q5_0_q8_1).  The dot of
+// vec_dot_q5_0_q8_1 split into load and apply like KqSplit, but the weight words come from one 8-byte and one 4-byte
+// 2-byte-aligned load (load8_a2 / load4_a2, as IQ4_NL's Multi<20>) instead of eight 16-bit loads, and the 5th-bit merge
+// is done once per weight part, not once per entry.  The integer sums are exact and the float line is the dot's own, so
+// the result is bit for bit vec_dot_q5_0_q8_1's.
+struct Q50Split {
+    struct W { int vi0[VDR_Q5_0], vi1[VDR_Q5_0]; float d; };
+    __dpct_inline__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
+        const block_q5_0* b = (const block_q5_0*) vbq + kbx;
+        const sycl::int2 ql = load8_a2(b->qs + 4 * iqs);   // words iqs, iqs + 1
+        const int qh = load4_a2(b->qh);
+        W r;
+#pragma unroll
+        for (int i = 0; i < VDR_Q5_0; ++i) {
+            const int vl = i ? ql.y() : ql.x();
+            const int vh = qh >> (4 * (iqs + i));
+            int vi0 = (vl >> 0) & 0x0F0F0F0F;
+            vi0 |= (vh << 4) & 0x00000010;
+            vi0 |= (vh << 11) & 0x00001000;
+            vi0 |= (vh << 18) & 0x00100000;
+            vi0 |= (vh << 25) & 0x10000000;
+            int vi1 = (vl >> 4) & 0x0F0F0F0F;
+            vi1 |= (vh >> 12) & 0x00000010;
+            vi1 |= (vh >> 5) & 0x00001000;
+            vi1 |= (vh << 2) & 0x00100000;
+            vi1 |= (vh << 9) & 0x10000000;
+            r.vi0[i] = vi0;
+            r.vi1[i] = vi1;
+        }
+        r.d = sycl::vec<sycl::half, 1>(b->d).convert<float, sycl::rounding_mode::automatic>()[0];
+        return r;
+    }
+    __dpct_inline__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        int sumi = 0, sumu = 0;
+#pragma unroll
+        for (int i = 0; i < VDR_Q5_0; ++i) {
+            const int u0 = get_int_b4(bq8_1->qs, iqs + i), u1 = get_int_b4(bq8_1->qs, iqs + i + QI5_0);
+            sumi = ggml_cuda_dp4a(r.vi0[i], u0, sumi);
+            sumi = ggml_cuda_dp4a(r.vi1[i], u1, sumi);
+            sumu = ggml_cuda_dp4a(0x01010101, u1, ggml_cuda_dp4a(0x01010101, u0, sumu));
+        }
+        const float d8 = bq8_1->ds[0];
+        return r.d * d8 * (float) (sumi - 16 * sumu);
+    }
+};
 // the lane kernels' multi-entry path: the IQ formats' Multi always, the K-quant splits unless KM is false
 template <int TY, bool KM> inline constexpr bool kEntryMulti = Multi<TY>::has || (KM && KqSplit<TY>::has);
 
-// One row against E activations at once, LANES lanes per row: the K-quant / Q5_1 / Q8_0 split (KqSplit).
+// One row against E activations at once, LANES lanes per row: the K-quant / Q5_1 / Q8_0 split (KqSplit), or Q5_0 down (Q50Split).
 template <int TY, int LANES, int E>
 __dpct_inline__ void row_dot_ksplit(const uint8_t* row, const block_q8_1* const* xs, int nb, int sub, float* out) {
     using F = Fmt<TY>;
-    using K = KqSplit<TY>;
+    using K = std::conditional_t<TY == 6, Q50Split, KqSplit<TY>>;
     float s[E];
 #pragma unroll
     for (int e = 0; e < E; ++e) s[e] = 0.f;
@@ -2192,7 +2237,7 @@ __dpct_inline__ void row_dot_multi_iq(const uint8_t* row, const block_q8_1* cons
 template <int TY, int LANES, int E>
 __dpct_inline__ void row_dot_multi(const uint8_t* row, const block_q8_1* const* xs, int nb, int sub, float* out,
                                    const void* grid = nullptr) {
-    if constexpr (KqSplit<TY>::has) row_dot_ksplit<TY, LANES, E>(row, xs, nb, sub, out);
+    if constexpr (KqSplit<TY>::has || TY == 6) row_dot_ksplit<TY, LANES, E>(row, xs, nb, sub, out);
     else row_dot_multi_iq<TY, LANES, E>(row, xs, nb, sub, out, grid);
 }
 
@@ -2521,7 +2566,8 @@ __dpct_inline__ void native_down_kernel(
         const uint8_t* wr = (const uint8_t*) grp_ptr[g] + off;
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         int e = e0;
-        if constexpr (kEntryMulti<TD, KM>) {
+        // Q5_0 down (TD == 6) takes the decode-once path too, one entry included (Q50Split: wide loads, bit for bit the dot's value)
+        if constexpr (kEntryMulti<TD, KM> || TD == 6) {
             for (; e + 4 <= e1; e += 4) {
                 const block_q8_1* xs[4] = {hq + (size_t) e * hb, hq + (size_t) (e + 1) * hb, hq + (size_t) (e + 2) * hb, hq + (size_t) (e + 3) * hb};
                 float o[4];
@@ -2539,8 +2585,15 @@ __dpct_inline__ void native_down_kernel(
             }
         }
         for (; e < e1; ++e) {
-            const float v = row_dot_lanes<TD, LN>(wr, hq + (size_t) e * hb, nb, sub);
-            if (sub == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = v;
+            if constexpr (TD == 6) {
+                const block_q8_1* xs[1] = {hq + (size_t) e * hb};
+                float o[1];
+                row_dot_multi<TD, LN, 1>(wr, xs, nb, sub, o);
+                if (sub == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = o[0];
+            } else {
+                const float v = row_dot_lanes<TD, LN>(wr, hq + (size_t) e * hb, nb, sub);
+                if (sub == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = v;
+            }
         }
     }
 }
