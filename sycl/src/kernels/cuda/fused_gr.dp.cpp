@@ -631,6 +631,114 @@ __dpct_inline__ void gr_down_sliced_kernel(GrMulti m, float* tile) {
         }
     }
 }
+// STRATA_GR_FUSE: gr_norm_split_port_kernel folded into gr_down_sliced_kernel (MORE = false). The RMS norm was its own
+// launch of T * 4 work-groups, ~8 us of pure load latency, ahead of a down kernel that only needs its 128-column slice
+// of xn. Work-group sl lies inside one stream (N is a multiple of 128), so it computes that stream's sums of squares
+// for the T tokens itself (the same elements, per-thread order, warp_sum and 8-warp sum as the norm kernel: the same
+// rs bits), builds its slice of (R' * w_norm) * rs, and writes the slice to xn and the group that owns the stream's
+// first slice writes rs (both are still read later: the PLE path and the up kernel). The first rows' weights are
+// loaded before the norm starts, so that DRAM latency hides the norm's. Everything after the barrier is the unfused
+// kernel's code, so the partials are the same bits.
+__dpct_inline__ void gr_down_sliced_norm_kernel(GrMulti m, float* tile) {
+    auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    auto& part = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[WARPS][kFusedGrMaxT]>(item.get_group());
+    const int t = (int) item.get_local_id(2), lane = t & 31, warp = t >> 5;
+    const int sl = (int) item.get_group(2), c0 = sl * GRS_COLS, cs = c0 / N;
+    const int T = m.T;
+    const int rsub = lane >> 2, q = lane & 3;
+    const bool inj = m.a[0].w_inject != nullptr;
+    auto load_w = [&](int r0, sycl::uint4 (&wv)[4]) {
+        const int r = r0 + warp * 8 + rsub;
+        const bool ok = r < LR || (r < GRS_ROWS && inj);
+        const uint16_t* wrow = r < LR ? m.a[0].w_down + (size_t) r * D : m.a[0].w_inject + (size_t) (ok ? r - LR : 0) * D;
+#pragma unroll
+        for (int cc = 0; cc < 4; ++cc)
+            wv[cc] = ok ? reinterpret_cast<const sycl::uint4*>(wrow + c0)[q + 4 * cc] : sycl::uint4(0, 0, 0, 0);
+    };
+    sycl::uint4 wv[4];
+    load_w(0, wv);
+    // the norm kernel's sums of squares of stream cs, one per token
+    float gw[kFusedGrMaxT], ss[kFusedGrMaxT];
+#pragma unroll
+    for (int k = 0; k < kFusedGrMaxT; ++k) {
+        ss[k] = 0.0f;
+        gw[k] = (k < T && m.a[k].apply) ? 2.0f * sigmoidf_(m.a[k].inj_prev[cs] / (float) HC) : 0.0f;
+    }
+    for (int i = t * 4; i < D; i += THREADS * 4) {
+        if (i / N != cs) continue;
+        const int d = i - cs * N;
+#pragma unroll
+        for (int k = 0; k < kFusedGrMaxT; ++k) {
+            if (k >= T) break;
+            sycl::float4 r = *reinterpret_cast<const sycl::float4*>(m.a[k].R + i);
+            if (m.a[k].apply) {
+                const sycl::float4 b = *reinterpret_cast<const sycl::float4*>(m.a[k].bo_prev + d);
+                r.x() = sycl::fma((float) (b.x()), gw[k], r.x());
+                r.y() = sycl::fma((float) (b.y()), gw[k], r.y());
+                r.z() = sycl::fma((float) (b.z()), gw[k], r.z());
+                r.w() = sycl::fma((float) (b.w()), gw[k], r.w());
+            }
+            ss[k] += r.x() * r.x() + r.y() * r.y() + r.z() * r.z() + r.w() * r.w();
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < kFusedGrMaxT; ++k) {
+        if (k >= T) break;
+        const float v = warp_sum(ss[k]);
+        if (lane == 0) part[warp][k] = v;
+    }
+    item.barrier(sycl::access::fence_space::local_space);
+    // warp k < T stages token k's 128 columns: 32 lanes x 4 floats
+    if (warp < T) {
+        const int k = warp;
+        float rsum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < WARPS; ++w) rsum += part[w][k];
+        const float rsk = sycl::rsqrt(rsum / (float) N + GR_PICK(m, k, eps));
+        const int i = c0 + lane * 4, d = i - cs * N;
+        sycl::float4 r = *reinterpret_cast<const sycl::float4*>(GR_PICK(m, k, R) + i);
+        if (GR_PICK(m, k, apply)) {
+            const float g2 = 2.0f * sigmoidf_(GR_PICK(m, k, inj_prev)[cs] / (float) HC);
+            const sycl::float4 b = *reinterpret_cast<const sycl::float4*>(GR_PICK(m, k, bo_prev) + d);
+            r.x() = sycl::fma((float) (b.x()), g2, r.x());
+            r.y() = sycl::fma((float) (b.y()), g2, r.y());
+            r.z() = sycl::fma((float) (b.z()), g2, r.z());
+            r.w() = sycl::fma((float) (b.w()), g2, r.w());
+        }
+        const sycl::float4 g = *reinterpret_cast<const sycl::float4*>(GR_PICK(m, k, w_norm) + i);
+        const float px = r.x() * g.x(), py = r.y() * g.y(), pz = r.z() * g.z(), pw = r.w() * g.w();
+        const sycl::float4 x(px * rsk, py * rsk, pz * rsk, pw * rsk);
+        *reinterpret_cast<sycl::float4*>(m.xn + (size_t) k * D + i) = x;
+        float* const tk = tile + k * GRS_COLS + lane * 4;
+        tk[0] = x.x(); tk[1] = x.y(); tk[2] = x.z(); tk[3] = x.w();
+        if (lane == 0 && sl == cs * (GRS_SLICES / HC)) GR_PICK(m, k, rs)[cs] = rsk;
+    }
+    item.barrier(sycl::access::fence_space::local_space);
+    for (int r0 = 0; r0 < GRS_ROWS; r0 += WARPS * 8) {
+        const int r = r0 + warp * 8 + rsub;
+        const bool ok = r < LR || (r < GRS_ROWS && inj);
+        if (r0 != 0) load_w(r0, wv);
+        float acc[kFusedGrMaxT];
+#pragma unroll
+        for (int k = 0; k < kFusedGrMaxT; ++k) {
+            acc[k] = 0.0f;
+            if (k < T) {
+#pragma unroll
+                for (int cc = 0; cc < 4; ++cc) acc[k] += dot8(wv[cc], tile + k * GRS_COLS + (q + 4 * cc) * 8);
+            }
+        }
+        auto sg = item.get_sub_group();
+#pragma unroll
+        for (int k = 0; k < kFusedGrMaxT; ++k) {
+            if (k >= T) break;
+            float v = acc[k];
+            v += sycl::permute_group_by_xor(sg, v, 1);
+            v += sycl::permute_group_by_xor(sg, v, 2);
+            if (q == 0 && ok) m.part2[((size_t) sl * kFusedGrMaxT + k) * GRS_ROWS + r] = v;
+        }
+    }
+}
+static_assert(N % GRS_COLS == 0 && GRS_SLICES % HC == 0, "a slice lies inside one stream, and each stream owns whole slices");
 static_assert(GRS_SLICES % 8 == 0, "the 8-at-a-time reduce reads whole groups of 8 slices");
 template <bool MORE = false, bool REUSE_LO = false>
 __dpct_inline__ void gr_down_reduce_kernel(GrMulti m) {
@@ -1993,7 +2101,11 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         }();
         (void) note;
     }
-    {
+    // STRATA_GR_FUSE (default on for Battlemage, =0: the separate norm launch): the norm runs inside the sliced down
+    // kernel, one launch fewer per half-layer and the same bits (see gr_down_sliced_norm_kernel)
+    static const bool fuse_on = strata::bm_default_on("STRATA_GR_FUSE", st->get_device());
+    const bool fuse = fuse_on && gr_norm_split() && gr_down_sliced() && !gr_more_groups(st);
+    if (!fuse) {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
@@ -2040,7 +2152,19 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         strata::kprof::kp(st, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& cgh) {
             sycl::local_accessor<float, 1> tl(sycl::range<1>((size_t) kFusedGrMaxT * GRS_COLS), cgh);
             const sycl::nd_range<3> nr(sycl::range(1, 1, GRS_SLICES) * sycl::range(1, 1, THREADS), sycl::range(1, 1, THREADS));
-            if (big)
+            if (fuse) {
+                if (big)
+                    cgh.parallel_for<dpct_kernel_name<class gr_down_sliced_norm_k_grf256>>(
+                        nr, sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
+                        [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+                            gr_down_sliced_norm_kernel(m, tl.get_multi_ptr<sycl::access::decorated::no>().get());
+                        });
+                else
+                    cgh.parallel_for<dpct_kernel_name<class gr_down_sliced_norm_k>>(
+                        nr, [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+                            gr_down_sliced_norm_kernel(m, tl.get_multi_ptr<sycl::access::decorated::no>().get());
+                        });
+            } else if (big)
                 cgh.parallel_for<dpct_kernel_name<class gr_down_sliced_k_grf256>>(
                     nr, sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
                     [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
