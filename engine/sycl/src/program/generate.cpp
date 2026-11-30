@@ -5425,7 +5425,8 @@ int main(int argc, char **argv) try {
     }
     // SYCL port, plan item 2: the experts that did not fit VRAM, mirrored once in pinned host memory the GPU reads
     // over PCIe (--stream-experts has no host copy otherwise: each routed miss was an SSD read). The share of misses
-    // the GPU takes is --pcie-frac; STRATA_MIRROR_MIB caps the mirror (default: MemAvailable less 4 GiB), 0 = off.
+    // the GPU takes is --pcie-frac; STRATA_MIRROR_MIB caps the mirror (default: the RAM this process can get, MemAvailable
+    // lowered to the room under its cgroup limit, less 4 GiB), 0 = off.
     unsigned long long* mirror_table_d = nullptr;   // [n_layers][n_expert] device-readable mirror addresses (0 = none)
     int64_t unmirrored_misses = 0;
     if (o.stream_experts && srcp == &gguf_src && o.expert_cache > 0) {
@@ -5472,6 +5473,12 @@ int main(int argc, char **argv) try {
                 if (std::strcmp(key, "MemAvailable:") == 0) { avail = kb << 10; break; }
             std::fclose(f);
         }
+        // MemAvailable ignores a cgroup limit (a container or a systemd slice): the mirror then asks for RAM the group
+        // cannot give.  host_available_memory lowers the figure to the room under the tightest limit; MemAvailable stays
+        // the answer when the cgroup tree cannot be read or the figure is not lower.
+        if (strata::core::detail::HostMemory hm; strata::core::detail::host_available_memory(hm) && hm.available > 0 &&
+                                                 (avail == 0 || hm.available < avail))
+            avail = hm.available;
         const char* mv = std::getenv("STRATA_MIRROR_MIB");
         uint64_t cap = mv ? (uint64_t) std::atoll(mv) << 20 : (avail > (4ull << 30) ? avail - (4ull << 30) : 0);
         // #6448: on an integrated GPU the mirror comes out of the pool the cache was sized from.  An auto cache took what
