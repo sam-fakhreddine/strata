@@ -1751,10 +1751,14 @@ template<> struct Split<6> {   // Q5_0
     __dpct_inline__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         const block_q5_0* bq5_0 = (const block_q5_0*) vbq + kbx;
         W r;
-        const int qh = get_int_b2(bq5_0->qh, 0);
+        // one 8-byte and one 4-byte 2-byte-aligned load (as IQ4_NL's Multi<20>) instead of three 16-bit-pair loads per entry
+        // group; the words are the same, so every output is bit for bit what get_int_b2 gave (VDR_Q5_0 == 2: words iqs, iqs + 1)
+        static_assert(VDR_Q5_0 == 2, "the wide load below reads exactly two words");
+        const sycl::int2 ql = load8_a2(bq5_0->qs + 4 * iqs);
+        const int qh = load4_a2(bq5_0->qh);
 #pragma unroll
         for (int i = 0; i < VDR_Q5_0; ++i) {
-            const int vl = get_int_b2(bq5_0->qs, iqs + i);
+            const int vl = i ? ql.y() : ql.x();
             const int vh = qh >> (4 * (iqs + i));
             int vi0 = (vl >> 0) & 0x0F0F0F0F;
             vi0 |= (vh << 4) & 0x00000010;
