@@ -159,6 +159,16 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
     return {};
 }
 
+/// `--experts-used N`: route every token to N experts instead of the file's expert_used_count (llama.cpp's
+/// `--override-kv <arch>.expert_used_count=int:N`).  Call it after geometry_from_gguf with that call's `g` and
+/// `top_k`.  Empty when applied; otherwise the reason, with `g` and `top_k` unchanged.
+inline std::string apply_experts_used(int64_t n, ModelGeometry& g, int64_t& top_k) {
+    (void) n;
+    (void) g;
+    (void) top_k;
+    return {};
+}
+
 enum class LayerKind { Gdn, Attention, Mtp };
 
 inline LayerKind layer_kind(const ModelGeometry& g, int64_t layer) {

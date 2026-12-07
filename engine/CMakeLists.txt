@@ -445,6 +445,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(gguf_geometry_test tests/core/gguf_geometry_test.cpp)
   target_link_libraries(gguf_geometry_test PRIVATE strata_artifact)
   add_test(NAME gguf_geometry_test COMMAND gguf_geometry_test)
+  # --experts-used on top of the file's geometry, and the q4_lite expert-count shapes (synthetic)
+  add_executable(experts_used_test tests/core/experts_used_test.cpp)
+  target_link_libraries(experts_used_test PRIVATE strata_artifact)
+  add_test(NAME experts_used_test COMMAND experts_used_test)
 
   # the hipBLASLt tuning header's architecture gate: RDNA4 siblings share solution IDs, RDNA3 siblings share
   # theirs, cross-family pairs and version mismatches stay rejected (synthetic tables: no model, no GPU)
