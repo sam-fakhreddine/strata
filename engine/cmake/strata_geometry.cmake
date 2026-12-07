@@ -33,10 +33,17 @@ elseif(NOT STRATA_GEOMETRY STREQUAL "flash_next")
   set(_strata_geo_label "${STRATA_GEOMETRY}")
 endif()
 
+# q4_lite_e10 and q4_lite_e12 are q4_lite with 10 or 12 experts per token (--experts-used): every q4_lite switch below holds for them too,
+# so a build of one differs from the q4_lite build only in the experts per token.
+set(_strata_q4_lite_family OFF)
+if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY MATCHES "^q4_lite(_e10|_e12)?$")
+  set(_strata_q4_lite_family ON)
+endif()
+
 # The looped-core adapter (--loop-adapter, the owner's Qwen4-35B-A3B-Loop.safetensors, community #7673) is compiled into the q4_lite shape only:
 # every other build (Flash-Next, Qwen3.6, Ling, Hy4, Inkling, SYCL ...) compiles the text it had before the adapter (STRATA_WITH_LOOP undefined).
 set(STRATA_WITH_LOOP_BUILD OFF)
-if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+if(_strata_q4_lite_family)
   set(STRATA_WITH_LOOP_BUILD ON)
   add_compile_definitions(STRATA_WITH_LOOP=1)
   message(STATUS "strata: looped-core adapter compiled in (STRATA_WITH_LOOP)")
@@ -46,7 +53,7 @@ endif()
 # every other build compiles the text it had before (STRATA_Q4_OPT undefined).  STRATA_Q4_OPT=0 in the environment switches them off at run time.
 # The CUDA build only (-DSTRATA_ENABLE_CUDA=ON): a HIP q4_lite build (measured on no AMD card) and a Metal / SYCL / CPU-only q4_lite build compile the text they had (the fused router kernel
 # native_router_topk_logits exists in kernels/cuda/native_router.cu only: a Metal q4_lite build with the macro on failed to link, found by the final pass on 507f1b34b2).
-if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
+if(_strata_q4_lite_family AND STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
   add_compile_definitions(STRATA_Q4_OPT=1)
 endif()
 

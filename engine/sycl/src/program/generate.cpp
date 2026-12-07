@@ -528,6 +528,7 @@ struct Options {
     bool ple_sync_submit = false;      ///< A/B arm: submit reads on the token thread, no I/O worker
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
+    int64_t experts_used = -1;         ///< --experts-used N (core::apply_experts_used); -1: the file's expert_used_count
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
@@ -842,6 +843,9 @@ void usage() {
                  "                       slightly lower precision (see bench/results/2026-09-27-kv-q4)\n"
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
+                 "  --experts-used N     route every token to N experts instead of the model file's\n"
+                 "                       expert_used_count; N must be the count this build is compiled for\n"
+                 "                       (`strata --geometry`: q4_lite 8, q4_lite_e10 10, q4_lite_e12 12)\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
@@ -1990,6 +1994,7 @@ int main(int argc, char **argv) try {
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") o.kv = next("--kv");
         else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
+        else if (a == "--experts-used") o.experts_used = std::atoll(next("--experts-used"));
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
         else if (a == "--stream-token") o.stream_token = true;
@@ -3017,6 +3022,14 @@ int main(int argc, char **argv) try {
                              o.native_preset.c_str(), e.what());
                 return 1;
             }
+        }
+        if (o.experts_used != -1) {
+            const std::string why = strata::core::apply_experts_used(o.experts_used, g, K);
+            if (!why.empty()) {
+                std::fprintf(stderr, "strata generate: %s\n", why.c_str());
+                return 1;
+            }
+            std::fprintf(stderr, "strata generate: %lld experts per token (--experts-used)\n", (long long) K);
         }
         using RST = strata::kernels::RopeScalingType;
         if (!o.rope_scaling.empty()) {
