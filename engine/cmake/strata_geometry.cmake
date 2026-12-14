@@ -33,10 +33,17 @@ elseif(NOT STRATA_GEOMETRY STREQUAL "flash_next")
   set(_strata_geo_label "${STRATA_GEOMETRY}")
 endif()
 
+# q4_lite_e10 and q4_lite_e12 are q4_lite with 10 or 12 experts per token (--experts-used): every q4_lite switch below holds for them too,
+# so a build of one differs from the q4_lite build only in the experts per token.
+set(_strata_q4_lite_family OFF)
+if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY MATCHES "^q4_lite(_e10|_e12)?$")
+  set(_strata_q4_lite_family ON)
+endif()
+
 # The looped-core adapter (--loop-adapter, the owner's Qwen4-35B-A3B-Loop.safetensors, community #7673) is compiled into the q4_lite shape only:
 # every other build (Flash-Next, Qwen3.6, Ling, Hy4, Inkling, SYCL ...) compiles the text it had before the adapter (STRATA_WITH_LOOP undefined).
 set(STRATA_WITH_LOOP_BUILD OFF)
-if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+if(_strata_q4_lite_family)
   set(STRATA_WITH_LOOP_BUILD ON)
   add_compile_definitions(STRATA_WITH_LOOP=1)
   message(STATUS "strata: looped-core adapter compiled in (STRATA_WITH_LOOP)")
@@ -48,13 +55,13 @@ endif()
 # RX 6700 XT with STRATA_RDNA23=1), and the compile-time-only 2048-wide reads (native_bf16.cu, verify_kernels.cu) ask it through their `fast` bits, so
 # every other AMD card runs the text a build without the macro ran (0.1.75.1).  Metal / SYCL / CPU-only q4_lite builds keep it off
 # (native_router.cu is CUDA/HIP-only: a Metal q4_lite build with the macro on failed to link, found by the final pass on 507f1b34b2).
-if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP))
+if(_strata_q4_lite_family AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP))
   add_compile_definitions(STRATA_Q4_OPT=1)
 endif()
 # SpecMoEOff++ PLE batch reads (PleTable::issue_batch_raw / collect_batch_raw, the 256-row stack path of PleReader::issue): the q4_lite shape only,
 # on every backend.  Every other build (Flash-Next, Hy4-Flash GGUF, Ling, Inkling ...) compiles ngram.cpp, ngram.hpp and ple_reader.cpp as they were
 # before (STRATA_Q4_PLE_BATCH_BUILD undefined: PleReader keeps its 64-row stack path).
-if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+if(_strata_q4_lite_family)
   add_compile_definitions(STRATA_Q4_PLE_BATCH_BUILD=1)
 endif()
 # Strix Halo (owner/gpu-strixhalo-q4): -DSTRATA_HALO_Q4_BUILD=ON lets q4_opt_enabled() ask the Strix Halo switch (include/strata/core/halo_q4.hpp) on a HIP q4_lite build
@@ -62,7 +69,7 @@ endif()
 # changes at run time either until STRATA_HALO_Q4=1 is set on a Strix Halo (gfx1151, 40 CUs, integrated); every other card refuses the switch, and the
 # compile-time-only 2048-wide reads of native_bf16.cu / verify_kernels.cu stay off on it (the fast bit comes from q4_opt_enabled()).
 option(STRATA_HALO_Q4_BUILD "HIP q4_lite: compile the Strix Halo (gfx1151) Qwen4 speed paths (run-time switch STRATA_HALO_Q4=1, off by default)" OFF)
-if(STRATA_HALO_Q4_BUILD AND NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND STRATA_ENABLE_HIP)
+if(STRATA_HALO_Q4_BUILD AND _strata_q4_lite_family AND STRATA_ENABLE_HIP)
   add_compile_definitions(STRATA_HALO_Q4_BUILD=1)
   message(STATUS "strata: Strix Halo Qwen4 paths compiled in (STRATA_HALO_Q4_BUILD; run-time switch STRATA_HALO_Q4=1)")
 elseif(STRATA_HALO_Q4_BUILD)
@@ -73,6 +80,7 @@ endif()
 # shape of the CUDA and HIP engines only (STRATA_HAVE_Q4S).  Every other build - Flash-Next and the other shapes, Metal, CPU-only - compiles the
 # text it had before: no q4lite sources, no zstd, no .strata reader, no q4s_expert.cu, and the shared files' Q4S code is compiled out.
 # engine/sycl sets the same definition from its own STRATA_SYCL_Q4S (sycl/CMakeLists.txt).  -DSTRATA_Q4S=OFF leaves it out of a q4_lite build.
+# LLM-2543: the q4_lite_e10 / _e12 shapes leave it out on purpose: they serve GGUF experts only, and the .strata route is written for 8 experts.
 option(STRATA_Q4S "CUDA / HIP q4_lite builds: compile the Qwen4 .strata (Q4S) expert route of the main engine" ON)
 set(STRATA_HAVE_Q4S_BUILD OFF)
 if(STRATA_Q4S AND NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND
