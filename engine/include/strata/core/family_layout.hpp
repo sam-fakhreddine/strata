@@ -159,6 +159,36 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
     return {};
 }
 
+/// `--experts-used N`: route every token to N experts instead of the file's expert_used_count (llama.cpp's
+/// `--override-kv <arch>.expert_used_count=int:N`).  Call it after geometry_from_gguf with that call's `g` and
+/// `top_k`.  Empty when applied; otherwise the reason, with `g` and `top_k` unchanged.
+/// Only the count this build is compiled for is accepted: the prompt path (prefill.cpp) and the verify window
+/// (verify.cpp) run at kCompiledGeometry.n_expert_used and turn themselves off at any other count.  Another count
+/// takes a build of another shape (q4_lite_e10, q4_lite_e12).
+inline std::string apply_experts_used(int64_t n, ModelGeometry& g, int64_t& top_k) {
+    char buf[320];
+    if (n < 1) {
+        std::snprintf(buf, sizeof buf, "--experts-used %lld: must be at least 1", (long long) n);
+        return buf;
+    }
+    if (n > g.n_expert) {
+        std::snprintf(buf, sizeof buf, "--experts-used %lld: the model has %lld experts", (long long) n,
+                      (long long) g.n_expert);
+        return buf;
+    }
+    const int64_t compiled = kCompiledGeometry.n_expert_used;
+    if (n != compiled) {
+        std::snprintf(buf, sizeof buf,
+                      "--experts-used %lld: this engine's kernels are built for %lld experts per token (the prompt "
+                      "path and the verify window run at that count): use a build of a shape compiled for %lld",
+                      (long long) n, (long long) compiled, (long long) n);
+        return buf;
+    }
+    g.n_expert_used = n;
+    top_k = n;
+    return {};
+}
+
 enum class LayerKind { Gdn, Attention, Mtp };
 
 inline LayerKind layer_kind(const ModelGeometry& g, int64_t layer) {
