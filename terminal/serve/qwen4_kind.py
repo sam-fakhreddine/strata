@@ -160,15 +160,17 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         mtp = None
         if any(f in args for f in ("--mtp", "--spec-min-p", "--batch-mtp")):
             args = _without(args, ("--mtp", "--spec", "--spec-min-p", "--batch-mtp")) + qwen4_family.GGUF_PLAIN_SPEC
+    rt_folder = build is None and be != "metal" and bool(mtp) and Path(str(mtp)).is_dir()      # a GGUF model under a name with no build (a finetune): its sidecar is the GGUF runtime folder, judged and started as one
+    gguf = qwen4_family.is_gguf_build(build) or rt_folder
     if mtp and str(cfg.get(qwen4_family.MTP_MODE_KEY) or "auto").lower() != "off":
-        gone = qwen4_family.mtp_files_missing(mtp, gguf=qwen4_family.is_gguf_build(build), metal=metal or be == "metal")       # the Metal engine reads mtp-q2_0.gguf beside the runtime folder, whatever the build is
+        gone = qwen4_family.mtp_files_missing(mtp, gguf=gguf, metal=metal or be == "metal")       # the Metal engine reads mtp-q2_0.gguf beside the runtime folder, whatever the build is
         if gone:                                                        # a derived file setup marked done is not there any more (deleted, cleaned, moved): the optional layer is left out, the model starts
             if announce:
                 print(f"[strata] Qwen4-35B-A3B: {MAC_NO_DRAFT_NOTE if be == 'metal' else MISSING_MTP_NOTE}", flush=True)
             mtp = None
             if any(f in args for f in ("--mtp", "--spec-min-p", "--batch-mtp")):
                 args = _without(args, ("--mtp", "--spec", "--spec-min-p", "--batch-mtp")) + qwen4_family.GGUF_PLAIN_SPEC
-    if mtp and not qwen4_family.mtp_ready(build, be):                    # a .strata build on the standalone host: the engine takes no --mtp yet (it would exit 2): the key is ignored
+    if mtp and not (qwen4_family.mtp_ready(build, be) or rt_folder):                  # a .strata build on the standalone host: the engine takes no --mtp yet (it would exit 2): the key is ignored
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.STRATA_COMING_NOTE}", flush=True)
         mtp = None
@@ -184,7 +186,6 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             if announce:
                 print(f"[strata] {NO_MTP_NOTE}", flush=True)
         else:
-            gguf = qwen4_family.is_gguf_build(qwen4_family.build_of_model_name(cfg.get("model_name")))
             if gguf:                                                    # the plain start has --spec 2 (a native pack needs >= 2); with the drafter it is --spec K --spec-min-p 0.5
                 args = _without(args, ("--spec", "--spec-min-p"))
             spec_k = cfg.get(qwen4_family.MTP_SPEC_CONFIG_KEY)                      # the K the launcher / setup chose for this card (default 3)
