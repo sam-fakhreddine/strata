@@ -59,6 +59,25 @@ class DraftLayer(unittest.TestCase):
             out, said = run(g.cfg, g.args)
             self.assertNotIn("--mtp", out)
 
+    def test_a_gguf_model_under_its_own_name_keeps_a_whole_runtime_folder(self):
+        # Catches: a GGUF model the launcher has no build for (a finetune under its own name) had its complete runtime folder checked as a file, called "not complete",
+        # and started without drafting
+        with tempfile.TemporaryDirectory() as d:
+            g = Gguf(Path(d))
+            cfg = {**g.cfg, "model_name": "qwen4-35b-a3b-unbound"}
+            out, said = run(cfg, g.args)
+            self.assertIn("--mtp", out)
+            self.assertEqual(out[out.index("--mtp") + 1], str(g.rt))
+            self.assertEqual(out[out.index("--spec") + 1], "3")
+            self.assertEqual(out.count("--spec"), 1)
+            self.assertEqual(out[out.index("--spec-min-p") + 1], "0.5")
+            self.assertNotIn("draft layer is not complete", said)
+            (g.rt / "dense.bin").unlink()                                   # the folder without its file: still not whole
+            out, said = run(cfg, g.args)
+            self.assertNotIn("--mtp", out)
+            self.assertEqual(out[out.index("--spec") + 1], "2")
+            self.assertIn("the draft layer is not complete on this computer", said)
+
     def test_a_mac_tier_needs_the_converted_gguf_beside_the_runtime_folder(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
